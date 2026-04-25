@@ -99,6 +99,27 @@ async function deletePosts(page, profileUrl, tab, logFile) {
       el.querySelector('[data-testid="tweetText"]')?.innerText?.trim() ?? "(no text)"
     , tweet);
 
+    // For replies tab: find the link of the tweet being replied to (the parent tweet above)
+    const repliedToUrl = tab === "replies" ? await page.evaluate((el, handle) => {
+      // Walk up to find the thread container, then find a tweet NOT by us
+      let node = el.parentElement;
+      for (let i = 0; i < 10; i++) {
+        if (!node) break;
+        // Look for sibling tweets in the same thread group
+        const allTweets = node.querySelectorAll('article[data-testid="tweet"]');
+        for (const t of allTweets) {
+          const statusLink = t.querySelector('a[href*="/status/"]');
+          if (!statusLink) continue;
+          const tweetHandle = statusLink.getAttribute("href")?.split("/")?.[1]?.toLowerCase();
+          if (tweetHandle && tweetHandle !== handle) {
+            return "https://x.com" + statusLink.getAttribute("href");
+          }
+        }
+        node = node.parentElement;
+      }
+      return null;
+    }, tweet, ownHandle) : null;
+
     // Re-query caret fresh to avoid stale element errors
     let menuOpened = false;
     for (let retry = 0; retry < 3; retry++) {
@@ -171,7 +192,9 @@ async function deletePosts(page, profileUrl, tab, logFile) {
     } catch {}
 
     count++;
-    log.push({ index: count, text: postText, deletedAt: new Date().toISOString() });
+    const entry = { index: count, text: postText, deletedAt: new Date().toISOString() };
+    if (repliedToUrl) entry.repliedTo = repliedToUrl;
+    log.push(entry);
     console.log(`🗑️  [${count}] "${postText.substring(0, 80)}"`);
     saveLog(logFile, log);
   }
@@ -270,6 +293,27 @@ async function unlikePosts(page, profileUrl, logFile) {
     const postText = await page.evaluate(el =>
       el.querySelector('[data-testid="tweetText"]')?.innerText?.trim() ?? "(no text)"
     , tweet);
+
+    // For replies tab: find the link of the tweet being replied to (the parent tweet above)
+    const repliedToUrl = tab === "replies" ? await page.evaluate((el, handle) => {
+      // Walk up to find the thread container, then find a tweet NOT by us
+      let node = el.parentElement;
+      for (let i = 0; i < 10; i++) {
+        if (!node) break;
+        // Look for sibling tweets in the same thread group
+        const allTweets = node.querySelectorAll('article[data-testid="tweet"]');
+        for (const t of allTweets) {
+          const statusLink = t.querySelector('a[href*="/status/"]');
+          if (!statusLink) continue;
+          const tweetHandle = statusLink.getAttribute("href")?.split("/")?.[1]?.toLowerCase();
+          if (tweetHandle && tweetHandle !== handle) {
+            return "https://x.com" + statusLink.getAttribute("href");
+          }
+        }
+        node = node.parentElement;
+      }
+      return null;
+    }, tweet, ownHandle) : null;
 
     // The like button on a liked post has aria-label containing "Unlike"
     const unlikeBtn = await tweet.$('[data-testid="unlike"]');
