@@ -1,0 +1,40 @@
+{
+  "name": "twitter-x-cleaner-automation",
+  "version": "1.0.0",
+  "description": "Open source browser automation toolkit for X (Twitter) — bulk delete posts, replies, retweets, and unlike posts without API keys",
+  "license": "MIT",
+  "author": "Muhammad Ahmad",
+  "type": "commonjs",
+  "main": "script.js",
+  "scripts": {
+    "start": "node script.js",
+    "dev": "node script.js",
+    "test": "echo \"No tests specified\""
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Mahmadabid/twitter-x-cleaner-automation.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Mahmadabid/twitter-x-cleaner-automation/issues"
+  },
+  "homepage": "https://github.com/Mahmadabid/twitter-x-cleaner-automation#readme",
+  "keywords": [
+    "twitter",
+    "x",
+    "automation",
+    "puppeteer",
+    "browser-automation",
+    "social-media",
+    "bulk-delete",
+    "delete-tweets",
+    "unlike",
+    "undo-retweet",
+    "twitter-cleaner",
+    "x-automation",
+    "no-api-key"
+  ],
+  "dependencies": {
+    "puppeteer-core": "^24.42.0"
+  }
+}
