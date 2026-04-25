@@ -43,24 +43,45 @@ function findChrome() {
   return candidates.find(p => fs.existsSync(p));
 }
 
-async function waitForTweet(page) {
-  for (let i = 0; i < 5; i++) {
-    const el = await page.$('[data-testid="tweet"]');
-    if (el) return el;
-    await sleep(3000);
+// ── Find a tweet to act on ────────────────────────────────────────────────────
+async function findOwnTweet(page, ownHandle) {
+  const tweets = await page.$$('[data-testid="tweet"]');
+  for (const t of tweets) {
+    const match = await page.evaluate((el, handle) => {
+      // Own post: status link starts with /handle/
+      const statusLink = el.querySelector('a[href*="/status/"]');
+      const author = statusLink?.getAttribute("href")?.split("/")?.[1]?.toLowerCase();
+      if (author === handle) return true;
+      // Repost: "You reposted" social context
+      const ctx = el.querySelector('[data-testid="socialContext"]');
+      if (ctx?.innerText?.toLowerCase().includes("reposted")) return true;
+      return false;
+    }, t, ownHandle);
+    if (match) return t;
   }
   return null;
 }
 
-// ── Delete own posts / replies ────────────────────────────────────────────────
-async function deletePosts(page, profileUrl, tab, logFile, state) {
-  const tabUrl = tab === "replies" ? `${profileUrl}/with_replies` : profileUrl;
+// ── Delete posts / replies / media / highlights ───────────────────────────────
+async function deletePosts(page, profileUrl, tab, logFile, state, ownHandle, repostLogFile = null) {
+  const tabUrls = {
+    posts:      profileUrl,
+    replies:    `${profileUrl}/with_replies`,
+    media:      `${profileUrl}/media`,
+    highlights: `${profileUrl}/highlights`,
+  };
+
   const log = loadLog(logFile);
+  const repostLog = repostLogFile ? loadLog(repostLogFile) : null;
   let count = log.length;
+  let repostCount = repostLog ? repostLog.length : 0;
   let emptyScrolls = 0;
+  let lastDeletedId = null;
+  let sameIdStreak  = 0;
 
   console.log(`\nNavigating to ${tab} tab...`);
-  await page.goto(tabUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
+  await page.goto(tabUrls[tab], { waitUntil: "domcontentloaded", timeout: 30000 });
+
   try {
     await page.waitForSelector('[data-testid="tweet"]', { timeout: 10000 });
   } catch {
@@ -69,142 +90,256 @@ async function deletePosts(page, profileUrl, tab, logFile, state) {
   }
   console.log(`Starting ${tab} deletion...\n`);
 
-  // Extract handle from profileUrl e.g. https://x.com/handle
-  const ownHandle = profileUrl.split("/").pop().toLowerCase();
+  // Media tab needs a different approach — click media item, delete from post page, come back
+  if (tab === "media") {
+    while (count < DELETE_LIMIT) {
+      if (state.rateLimited) {
+        console.log("⏳ Rate limited (429). Waiting 60s...");
+        await sleep(60000);
+        await page.reload({ waitUntil: "domcontentloaded", timeout: 30000 });
+        await sleep(3000);
+        state.rateLimited = false;
+        continue;
+      }
 
-  let lastDeletedId = null;
-  let sameIdStreak = 0;
+      // Find first media item
+      const mediaItem = await page.$('[data-testid="cellInnerDiv"] a[href*="/status/"]');
+      if (!mediaItem) {
+        await page.evaluate(() => window.scrollBy(0, 500));
+        emptyScrolls++;
+        if (emptyScrolls > 9) { console.log("No more media."); break; }
+        await sleep(3000);
+        continue;
+      }
+      emptyScrolls = 0;
+
+      // Click media to open the post page
+      const postUrl = await page.evaluate(el => "https://x.com" + el.getAttribute("href"), mediaItem);
+      await page.goto(postUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
+
+      try { await page.waitForSelector('[data-testid="tweet"]', { timeout: 8000 }); }
+      catch {
+        await page.goto(tabUrls["media"], { waitUntil: "domcontentloaded", timeout: 30000 });
+        await sleep(2000);
+        continue;
+      }
+
+      // Find the tweet and get its text
+      const tweet = await page.$('[data-testid="tweet"]');
+      if (!tweet) {
+        await page.goto(tabUrls["media"], { waitUntil: "domcontentloaded", timeout: 30000 });
+        await sleep(2000);
+        continue;
+      }
+
+      const postText = await page.evaluate(el =>
+        el.querySelector('[data-testid="tweetText"]')?.innerText?.trim() ?? "(no text)"
+      , tweet);
+
+      // Open caret and delete
+      let deleted = false;
+      for (let retry = 0; retry < 3; retry++) {
+        try {
+          const freshTweet = await page.$('[data-testid="tweet"]');
+          if (!freshTweet) break;
+          const caret = await freshTweet.$('[data-testid="caret"]');
+          if (!caret) break;
+          await caret.click();
+          await page.waitForSelector('[role="menuitem"]', { timeout: 3000 });
+
+          const hasDelete = await page.evaluate(() =>
+            Array.from(document.querySelectorAll('[role="menuitem"]')).some(i => i.innerText?.trim().toLowerCase() === "delete")
+          );
+          if (!hasDelete) { await page.keyboard.press("Escape"); break; }
+
+          await page.evaluate(() =>
+            Array.from(document.querySelectorAll('[role="menuitem"]'))
+              .find(i => i.innerText?.trim().toLowerCase() === "delete")?.click()
+          );
+
+          try {
+            await page.waitForSelector('[data-testid="confirmationSheetConfirm"]', { timeout: 3000 });
+            await page.click('[data-testid="confirmationSheetConfirm"]');
+          } catch {
+            await page.evaluate(() =>
+              Array.from(document.querySelectorAll('[role="button"]'))
+                .find(b => b.innerText?.trim().toLowerCase() === "delete")?.click()
+            );
+          }
+          deleted = true;
+          break;
+        } catch {
+          await page.keyboard.press("Escape");
+          await sleep(1000);
+        }
+      }
+
+      if (deleted) {
+        count++;
+        const entry = { index: count, text: postText, tweetId: postUrl.split("/status/")?.[1], deletedAt: new Date().toISOString() };
+        log.push(entry);
+        console.log(`🗑️  [${count}] "${postText.substring(0, 80)}"`);
+        saveLog(logFile, log);
+        await sleep(1000);
+      }
+
+      // Go back to media tab
+      await page.goto(tabUrls["media"], { waitUntil: "domcontentloaded", timeout: 30000 });
+      try { await page.waitForSelector('[data-testid="cellInnerDiv"]', { timeout: 8000 }); }
+      catch {}
+      await sleep(1000);
+    }
+    console.log(`✅ media: done.`);
+    return;
+  }
 
   while (count < DELETE_LIMIT) {
-    // Find the first tweet that belongs to this user
-    const tweets = await page.$$('[data-testid="tweet"]');
-    let tweet = null;
-    for (const t of tweets) {
-      const authorHandle = await page.evaluate(el => {
-        const link = el.querySelector('a[href*="/status/"]');
-        if (!link) return null;
-        // href is like /username/status/123
-        return link.getAttribute("href")?.split("/")?.[1]?.toLowerCase() ?? null;
-      }, t);
-      if (authorHandle === ownHandle) { tweet = t; break; }
-    }
-
-    if (!tweet) {
-      await page.evaluate(() => window.scrollBy(0, 500));
-      emptyScrolls++;
-      if (emptyScrolls > 9) { console.log("No more posts found."); break; }
-      await sleep(3000);
-      continue;
-    }
-    emptyScrolls = 0;
-
-    const { postText, tweetId } = await page.evaluate((el, handle) => {
-      const statusLinks = Array.from(el.querySelectorAll('a[href*="/status/"]'));
-      const ownLink = statusLinks.find(l => l.getAttribute("href")?.split("/")?.[1]?.toLowerCase() === handle);
-      const id = ownLink?.getAttribute("href")?.split("/status/")?.[1] ?? null;
-      return {
-        postText: el.querySelector('[data-testid="tweetText"]')?.innerText?.trim() ?? "(no text)",
-        tweetId: id,
-      };
-    }, tweet, ownHandle);
-
-    // For replies tab: find the link of the tweet being replied to (the parent tweet above)
-    const repliedToUrl = tab === "replies" ? await page.evaluate((el, handle) => {
-      // Walk up to find the thread container, then find a tweet NOT by us
-      let node = el.parentElement;
-      for (let i = 0; i < 10; i++) {
-        if (!node) break;
-        // Look for sibling tweets in the same thread group
-        const allTweets = node.querySelectorAll('article[data-testid="tweet"]');
-        for (const t of allTweets) {
-          const statusLink = t.querySelector('a[href*="/status/"]');
-          if (!statusLink) continue;
-          const tweetHandle = statusLink.getAttribute("href")?.split("/")?.[1]?.toLowerCase();
-          if (tweetHandle && tweetHandle !== handle) {
-            return "https://x.com" + statusLink.getAttribute("href");
-          }
-        }
-        node = node.parentElement;
-      }
-      return null;
-    }, tweet, ownHandle) : null;
-
-    // Check for rate limit — pause and reload if hit
+    // Rate limit check
     if (state.rateLimited) {
-      const waitSec = 60;
-      console.log(`⏳ Rate limited by X (429). Waiting ${waitSec}s before continuing...`);
-      await sleep(waitSec * 1000);
+      console.log("⏳ Rate limited (429). Waiting 60s...");
+      await sleep(60000);
       await page.reload({ waitUntil: "domcontentloaded", timeout: 30000 });
       await sleep(3000);
       state.rateLimited = false;
       continue;
     }
 
-    // Re-query caret fresh to avoid stale element errors
-    let menuOpened = false;
-    for (let retry = 0; retry < 3; retry++) {
-      try {
-        // Re-find the tweet each retry in case DOM refreshed
-        const freshTweets = await page.$$('[data-testid="tweet"]');
-        let freshTweet = null;
-        for (const t of freshTweets) {
-          const authorHandle = await page.evaluate(el => {
-            const link = el.querySelector('a[href*="/status/"]');
-            return link?.getAttribute("href")?.split("/")?.[1]?.toLowerCase() ?? null;
-          }, t);
-          if (authorHandle === ownHandle) { freshTweet = t; break; }
-        }
-        if (!freshTweet) break;
+    const tweet = await findOwnTweet(page, ownHandle);
 
-        const caret = await freshTweet.$('[data-testid="caret"]');
-        if (!caret) break;
-        await caret.click();
-        await page.waitForSelector('[role="menuitem"]', { timeout: 3000 });
-        menuOpened = true;
-        break;
-      } catch {
-        await page.keyboard.press("Escape");
-        await sleep(1000);
-      }
-    }
-    if (!menuOpened) {
-      await page.evaluate(() => window.scrollBy(0, 300));
-      await sleep(800);
-      continue;
-    }
-
-    const hasDelete = await page.evaluate(() =>
-      Array.from(document.querySelectorAll('[role="menuitem"]')).some(i => i.innerText?.trim().toLowerCase() === "delete")
-    );
-
-    if (!hasDelete) {
-      await page.keyboard.press("Escape");
-      await sleep(300);
-      await page.evaluate(() => window.scrollBy(0, 300));
-      await sleep(800);
+    if (!tweet) {
+      await page.evaluate(() => window.scrollBy(0, 500));
       emptyScrolls++;
-      if (emptyScrolls > 10) { console.log("Too many non-deletable posts — stopping."); break; }
+      if (emptyScrolls > 9) { console.log(`No more ${tab} found.`); break; }
+      await sleep(3000);
       continue;
+    }
+    emptyScrolls = 0;
+
+    // Get post info
+    const { postText, tweetId } = await page.evaluate((el, handle) => {
+      const links = Array.from(el.querySelectorAll('a[href*="/status/"]'));
+      const ownLink = links.find(l => l.getAttribute("href")?.split("/")?.[1]?.toLowerCase() === handle);
+      return {
+        postText: el.querySelector('[data-testid="tweetText"]')?.innerText?.trim() ?? "(no text)",
+        tweetId:  ownLink?.getAttribute("href")?.split("/status/")?.[1] ?? null,
+      };
+    }, tweet, ownHandle);
+
+    // Replied-to URL for replies tab
+    const repliedToUrl = tab === "replies" ? await page.evaluate((el, handle) => {
+      let node = el.parentElement;
+      for (let i = 0; i < 10; i++) {
+        if (!node) break;
+        const allTweets = node.querySelectorAll('article[data-testid="tweet"]');
+        for (const t of allTweets) {
+          const link = t.querySelector('a[href*="/status/"]');
+          if (!link) continue;
+          const h = link.getAttribute("href")?.split("/")?.[1]?.toLowerCase();
+          if (h && h !== handle) return "https://x.com" + link.getAttribute("href");
+        }
+        node = node.parentElement;
+      }
+      return null;
+    }, tweet, ownHandle) : null;
+
+    // Check if this is a repost — handle via repost icon click instead of caret
+    const isRepost = await page.evaluate(el => {
+      const ctx = el.querySelector('[data-testid="socialContext"]');
+      return ctx?.innerText?.toLowerCase().includes("reposted") ?? false;
+    }, tweet);
+
+    if (isRepost) {
+      // Click the repost icon directly — opens a small popover with "Undo repost"
+      let undone = false;
+      for (let retry = 0; retry < 3; retry++) {
+        try {
+          const freshTweet = await findOwnTweet(page, ownHandle);
+          if (!freshTweet) break;
+          // Click the green unretweet button (data-testid="unretweet")
+          const repostBtn = await freshTweet.$('[data-testid="unretweet"]');
+          if (!repostBtn) break;
+          await repostBtn.click();
+          // Wait for the dropdown menu
+          await page.waitForSelector('[role="menuitem"]', { timeout: 3000 });
+          // Click "Undo repost" menu item
+          await page.evaluate(() => {
+            const items = Array.from(document.querySelectorAll('[role="menuitem"]'));
+            const btn = items.find(i => i.innerText?.toLowerCase().includes("undo repost"));
+            btn?.click();
+          });
+          await sleep(500);
+          undone = true;
+          break;
+        } catch {
+          await page.keyboard.press("Escape");
+          await sleep(1000);
+        }
+      }
+      if (!undone) {
+        await page.evaluate(() => window.scrollBy(0, 300));
+        await sleep(800);
+        continue;
+      }
+    } else {
+      // Own post — open caret menu and delete
+      let menuOpened = false;
+      for (let retry = 0; retry < 3; retry++) {
+        try {
+          const freshTweet = await findOwnTweet(page, ownHandle);
+          if (!freshTweet) break;
+          const caret = await freshTweet.$('[data-testid="caret"]');
+          if (!caret) break;
+          await caret.click();
+          await page.waitForSelector('[role="menuitem"]', { timeout: 3000 });
+          menuOpened = true;
+          break;
+        } catch {
+          await page.keyboard.press("Escape");
+          await sleep(1000);
+        }
+      }
+      if (!menuOpened) {
+        await page.evaluate(() => window.scrollBy(0, 300));
+        await sleep(800);
+        continue;
+      }
+
+      const hasDelete = await page.evaluate(() =>
+        Array.from(document.querySelectorAll('[role="menuitem"]')).some(i => i.innerText?.trim().toLowerCase() === "delete")
+      );
+
+      if (!hasDelete) {
+        await page.keyboard.press("Escape");
+        await sleep(300);
+        await page.evaluate(() => window.scrollBy(0, 300));
+        await sleep(800);
+        emptyScrolls++;
+        if (emptyScrolls > 10) { console.log("Too many non-deletable posts — stopping."); break; }
+        continue;
+      }
+
+      emptyScrolls = 0;
+
+      await page.evaluate(() =>
+        Array.from(document.querySelectorAll('[role="menuitem"]'))
+          .find(i => i.innerText?.trim().toLowerCase() === "delete")?.click()
+      );
+
+      // Confirm modal
+      try {
+        await page.waitForSelector('[data-testid="confirmationSheetConfirm"]', { timeout: 3000 });
+        await page.click('[data-testid="confirmationSheetConfirm"]');
+      } catch {
+        await page.evaluate(() =>
+          Array.from(document.querySelectorAll('[role="button"]'))
+            .find(b => b.innerText?.trim().toLowerCase() === "delete")?.click()
+        );
+      }
     }
 
     emptyScrolls = 0;
 
-    await page.evaluate(() =>
-      Array.from(document.querySelectorAll('[role="menuitem"]'))
-        .find(i => i.innerText?.trim().toLowerCase() === "delete")?.click()
-    );
-
-    try {
-      await page.waitForSelector('[data-testid="confirmationSheetConfirm"]', { timeout: 3000 });
-      await page.click('[data-testid="confirmationSheetConfirm"]');
-    } catch {
-      await page.evaluate(() =>
-        Array.from(document.querySelectorAll('[role="button"]'))
-          .find(b => b.innerText?.trim().toLowerCase() === "delete")?.click()
-      );
-    }
-
-    // Verify deletion actually happened — if tweet is still there, don't count it
+    // Verify tweet actually disappeared
     let actuallyDeleted = false;
     try {
       await page.waitForFunction(
@@ -213,18 +348,17 @@ async function deletePosts(page, profileUrl, tab, logFile, state) {
       );
       actuallyDeleted = true;
     } catch {
-      // Tweet still visible — deletion failed silently
-      console.log(`⚠️  Deletion did not go through for: "${postText.substring(0, 60)}" — retrying...`);
+      console.log(`⚠️  Did not disappear: "${postText.substring(0, 60)}" — retrying...`);
       await sleep(1000);
     }
 
     if (!actuallyDeleted) continue;
 
-    // Detect stuck loop by tweet ID — same ID appearing repeatedly means X isn't removing it
+    // Stuck loop detection by tweet ID
     if (tweetId && tweetId === lastDeletedId) {
       sameIdStreak++;
       if (sameIdStreak >= 3) {
-        console.log("⚠️  Same tweet ID appearing repeatedly — reloading page...");
+        console.log("⚠️  Same tweet ID repeating — reloading...");
         await page.reload({ waitUntil: "domcontentloaded", timeout: 30000 });
         await sleep(3000);
         sameIdStreak = 0;
@@ -244,76 +378,11 @@ async function deletePosts(page, profileUrl, tab, logFile, state) {
     saveLog(logFile, log);
   }
 
-  console.log(`✅ ${tab}: deleted ${count - log.length + count} item(s).`);
-}
-
-// ── Undo retweets ─────────────────────────────────────────────────────────────
-async function undoRetweets(page, profileUrl, logFile, state) {
-  const log = loadLog(logFile);
-  let count = log.length;
-  let emptyScrolls = 0;
-
-  console.log("\nNavigating to posts tab for retweets...");
-  await page.goto(profileUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
-  try {
-    await page.waitForSelector('[data-testid="tweet"]', { timeout: 10000 });
-  } catch {
-    console.log("No posts found for retweets — skipping.");
-    return;
-  }
-  console.log("Looking for retweets...\n");
-
-  while (count < DELETE_LIMIT) {
-    // Find a retweet (has "Undo repost" in its caret menu)
-    const tweets = await page.$$('[data-testid="tweet"]');
-    let found = false;
-
-    for (const tweet of tweets) {
-      const caret = await tweet.$('[data-testid="caret"]');
-      if (!caret) continue;
-      await caret.click();
-
-      try { await page.waitForSelector('[role="menuitem"]', { timeout: 2000 }); }
-      catch { await page.keyboard.press("Escape"); continue; }
-
-      const hasUndo = await page.evaluate(() =>
-        Array.from(document.querySelectorAll('[role="menuitem"]'))
-          .some(i => i.innerText?.toLowerCase().includes("undo repost"))
-      );
-
-      if (!hasUndo) { await page.keyboard.press("Escape"); await sleep(200); continue; }
-
-      const postText = await page.evaluate(el =>
-        el.querySelector('[data-testid="tweetText"]')?.innerText?.trim() ?? "(retweet)"
-      , tweet);
-
-      await page.evaluate(() =>
-        Array.from(document.querySelectorAll('[role="menuitem"]'))
-          .find(i => i.innerText?.toLowerCase().includes("undo repost"))?.click()
-      );
-
-      await sleep(800);
-      count++;
-      log.push({ index: count, text: postText, undoneAt: new Date().toISOString() });
-      console.log(`↩️  [${count}] Undo repost: "${postText.substring(0, 80)}"`);
-      saveLog(logFile, log);
-      found = true;
-      break;
-    }
-
-    if (!found) {
-      await page.evaluate(() => window.scrollBy(0, 500));
-      emptyScrolls++;
-      if (emptyScrolls > 9) { console.log("No more retweets found."); break; }
-      await sleep(3000);
-    } else {
-      emptyScrolls = 0;
-    }
-  }
+  console.log(`✅ ${tab}: done. Total deleted this session: ${count - (APPEND_MODE ? loadLog(logFile).length - (count) : 0)}`);
 }
 
 // ── Unlike posts ──────────────────────────────────────────────────────────────
-async function unlikePosts(page, profileUrl, logFile, state) {
+async function unlikePosts(page, profileUrl, logFile, state, ownHandle) {
   const log = loadLog(logFile);
   let count = log.length;
   let emptyScrolls = 0;
@@ -323,91 +392,79 @@ async function unlikePosts(page, profileUrl, logFile, state) {
 
   try { await page.waitForSelector('[data-testid="tweet"]', { timeout: 10000 }); }
   catch { console.log("No likes found — skipping."); return; }
-
   console.log("Starting unlike...\n");
 
   while (count < DELETE_LIMIT) {
-    const tweet = await waitForTweet(page);
-    if (!tweet) {
-      await page.evaluate(() => window.scrollBy(0, 500));
-      emptyScrolls++;
-      if (emptyScrolls > 9) { console.log("No more likes."); break; }
+    if (state.rateLimited) {
+      console.log("⏳ Rate limited (429). Waiting 60s...");
+      await sleep(60000);
+      await page.reload({ waitUntil: "domcontentloaded", timeout: 30000 });
+      await sleep(3000);
+      state.rateLimited = false;
       continue;
     }
 
-    const { postText, tweetId } = await page.evaluate((el, handle) => {
-      const statusLinks = Array.from(el.querySelectorAll('a[href*="/status/"]'));
-      const ownLink = statusLinks.find(l => l.getAttribute("href")?.split("/")?.[1]?.toLowerCase() === handle);
-      const id = ownLink?.getAttribute("href")?.split("/status/")?.[1] ?? null;
-      return {
-        postText: el.querySelector('[data-testid="tweetText"]')?.innerText?.trim() ?? "(no text)",
-        tweetId: id,
-      };
-    }, tweet, ownHandle);
+    // Find first tweet that has the unlike button (pink heart = already liked)
+    const tweets = await page.$$('[data-testid="tweet"]');
+    let tweet = null;
+    let unlikeBtn = null;
+    for (const t of tweets) {
+      const btn = await t.$('[data-testid="unlike"]');
+      if (btn) { tweet = t; unlikeBtn = btn; break; }
+    }
 
-    // For replies tab: find the link of the tweet being replied to (the parent tweet above)
-    const repliedToUrl = tab === "replies" ? await page.evaluate((el, handle) => {
-      // Walk up to find the thread container, then find a tweet NOT by us
-      let node = el.parentElement;
-      for (let i = 0; i < 10; i++) {
-        if (!node) break;
-        // Look for sibling tweets in the same thread group
-        const allTweets = node.querySelectorAll('article[data-testid="tweet"]');
-        for (const t of allTweets) {
-          const statusLink = t.querySelector('a[href*="/status/"]');
-          if (!statusLink) continue;
-          const tweetHandle = statusLink.getAttribute("href")?.split("/")?.[1]?.toLowerCase();
-          if (tweetHandle && tweetHandle !== handle) {
-            return "https://x.com" + statusLink.getAttribute("href");
-          }
-        }
-        node = node.parentElement;
-      }
-      return null;
-    }, tweet, ownHandle) : null;
-
-    // The like button on a liked post has aria-label containing "Unlike"
-    const unlikeBtn = await tweet.$('[data-testid="unlike"]');
-    if (!unlikeBtn) {
-      await page.evaluate(() => window.scrollBy(0, 300));
-      await sleep(800);
+    if (!tweet || !unlikeBtn) {
+      await page.evaluate(() => window.scrollBy(0, 500));
       emptyScrolls++;
+      if (emptyScrolls > 9) { console.log("No more likes."); break; }
+      await sleep(3000);
       continue;
     }
 
     emptyScrolls = 0;
+
+    const postText = await page.evaluate(el =>
+      el.querySelector('[data-testid="tweetText"]')?.innerText?.trim() ?? "(no text)"
+    , tweet);
+
     await unlikeBtn.click();
 
-    try {
-      await page.waitForFunction(
-        txt => !Array.from(document.querySelectorAll('[data-testid="tweetText"]')).some(el => el.innerText?.trim() === txt),
-        { timeout: 5000 }, postText
-      );
-    } catch {}
+    // Wait for THIS tweet's button to flip from "unlike" to "like"
+    let unliked = false;
+    for (let i = 0; i < 5; i++) {
+      await sleep(800);
+      const stillUnlike = await tweet.$('[data-testid="unlike"]');
+      if (!stillUnlike) { unliked = true; break; }
+    }
+
+    if (!unliked) {
+      console.log(`⚠️  Unlike did not register for: "${postText.substring(0, 60)}" — retrying...`);
+      continue;
+    }
 
     count++;
     log.push({ index: count, text: postText, unlikedAt: new Date().toISOString() });
-    console.log(`💔 [${count}] Unliked: "${postText.substring(0, 80)}"`);
+    console.log(`💔 [${count}] "${postText.substring(0, 80)}"`);
     saveLog(logFile, log);
   }
 
-  console.log(`✅ Unliked ${count} post(s).`);
+  console.log(`✅ likes: done.`);
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 (async () => {
-  // Ask what to do
   console.log(`
 What would you like to do? (enter numbers separated by commas)
-  1) Delete posts
+  1) Delete posts (includes reposts)
   2) Delete replies
-  3) Undo retweets
-  4) Unlike posts
-  5) All of the above
+  3) Unlike posts
+  4) Delete media
+  5) Delete highlights
+  6) All of the above
 `);
-  const answer = await ask("Your choice (e.g. 1,3,4): ");
+  const answer = await ask("Your choice (e.g. 1,3): ");
   const raw = new Set(answer.split(",").map(s => s.trim()));
-  const choices = raw.has("5") ? new Set(["1", "2", "3", "4"]) : raw;
+  const choices = raw.has("6") ? new Set(["1", "2", "3", "4", "5"]) : raw;
 
   const browser = await puppeteer.launch({
     executablePath: findChrome(),
@@ -423,32 +480,27 @@ What would you like to do? (enter numbers separated by commas)
     Object.defineProperty(navigator, "webdriver", { get: () => undefined });
   });
 
-  // Prevent accidental navigation away from X profile pages
+  // Block navigation away from X
   await page.setRequestInterception(true);
-  const ALLOWED_HOSTS = ["x.com", "abs.twimg.com", "pbs.twimg.com", "api.x.com", "t.co"];
+  const ALLOWED = ["x.com", "abs.twimg.com", "pbs.twimg.com", "api.x.com", "t.co"];
   page.on("request", req => {
-    const url = req.url();
-    const type = req.resourceType();
-    if (type === "document") {
+    if (req.resourceType() === "document") {
       try {
-        const host = new URL(url).hostname;
-        if (!ALLOWED_HOSTS.some(h => host === h || host.endsWith("." + h))) {
-          console.log("Blocked navigation to:", url);
-          req.abort();
-          return;
+        const host = new URL(req.url()).hostname;
+        if (!ALLOWED.some(h => host === h || host.endsWith("." + h))) {
+          req.abort(); return;
         }
       } catch {}
     }
     req.continue();
   });
 
-  // Detect 429 rate limit from X API and pause
+  // Detect 429 rate limit
   const state = { rateLimited: false };
-  page.on("response", async res => {
-    if (res.url().includes("DeleteTweet") || res.url().includes("CreateRetweet") || res.url().includes("FavoriteTweet")) {
-      if (res.status() === 429) {
-        state.rateLimited = true;
-      }
+  page.on("response", res => {
+    if (res.status() === 429 &&
+        (res.url().includes("DeleteTweet") || res.url().includes("FavoriteTweet") || res.url().includes("UnfavoriteTweet"))) {
+      state.rateLimited = true;
     }
   });
 
@@ -475,10 +527,13 @@ What would you like to do? (enter numbers separated by commas)
     profileUrl = `https://x.com/${username}`;
   }
 
-  if (choices.has("1")) await deletePosts(page, profileUrl, "posts",   path.join(OUT_DIR, "deleted-posts.json"), state);
-  if (choices.has("2")) await deletePosts(page, profileUrl, "replies", path.join(OUT_DIR, "deleted-replies.json"), state);
-  if (choices.has("3")) await undoRetweets(page, profileUrl,           path.join(OUT_DIR, "undone-retweets.json"), state);
-  if (choices.has("4")) await unlikePosts(page, profileUrl,            path.join(OUT_DIR, "unliked-posts.json"), state);
+  const ownHandle = profileUrl.split("/").pop().toLowerCase();
+
+  if (choices.has("1")) await deletePosts(page, profileUrl, "posts",      path.join(OUT_DIR, "deleted-posts.json"),      state, ownHandle, path.join(OUT_DIR, "undone-reposts.json"));
+  if (choices.has("2")) await deletePosts(page, profileUrl, "replies",    path.join(OUT_DIR, "deleted-replies.json"),    state, ownHandle);
+  if (choices.has("3")) await unlikePosts(page, profileUrl,               path.join(OUT_DIR, "unliked-posts.json"),      state, ownHandle);
+  if (choices.has("4")) await deletePosts(page, profileUrl, "media",      path.join(OUT_DIR, "deleted-media.json"),      state, ownHandle);
+  if (choices.has("5")) await deletePosts(page, profileUrl, "highlights", path.join(OUT_DIR, "deleted-highlights.json"), state, ownHandle);
 
   console.log("\n✅ All done.");
   await browser.close();

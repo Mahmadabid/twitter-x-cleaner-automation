@@ -1,15 +1,16 @@
 # twitter-x-cleaner-automation
 
-Browser automation toolkit for X (Twitter) — bulk delete posts, replies, retweets, and unlike posts. No API keys required.
+Browser automation toolkit for X (Twitter) — bulk delete posts, replies, media, highlights, undo retweets, and unlike posts. No API keys required.
 
 ## What it does
 
 The script opens Chrome using your existing profile and lets you pick which actions to run:
 
-- **Delete posts** — removes your own tweets one by one
-- **Delete replies** — removes replies you have made
-- **Undo retweets** — undoes reposts from your profile
+- **Delete posts** — removes your own tweets and reposts
+- **Delete replies** — removes replies you have made, with a link to the original tweet
 - **Unlike posts** — removes likes from your liked posts
+- **Delete media** — removes posts from your media tab
+- **Delete highlights** — removes posts from your highlights tab
 
 Each action saves a log to the `output/` folder so you always have a record of what was removed.
 
@@ -38,11 +39,12 @@ You will be prompted to choose what to delete:
 
 ```
 What would you like to do? (enter numbers separated by commas)
-  1) Delete posts
+  1) Delete posts (includes reposts)
   2) Delete replies
-  3) Undo retweets
-  4) Unlike posts
-  5) All of the above
+  3) Unlike posts
+  4) Delete media
+  5) Delete highlights
+  6) All of the above
 
 Your choice (e.g. 1,3,4):
 ```
@@ -84,24 +86,29 @@ Each action writes to its own log file inside `output/`:
 |---|---|
 | Delete posts | `output/deleted-posts.json` |
 | Delete replies | `output/deleted-replies.json` |
-| Undo retweets | `output/undone-retweets.json` |
 | Unlike posts | `output/unliked-posts.json` |
+| Delete media | `output/deleted-media.json` |
+| Delete highlights | `output/deleted-highlights.json` |
 
-By default new runs append to existing logs. Pass `overwrite` as the third argument to start fresh.
+Reply entries include a `repliedTo` field with a direct link to the original tweet. By default new runs append to existing logs. Pass `overwrite` as the third argument to start fresh.
+
+## Rate limiting
+
+X enforces a rate limit on delete actions. If the limit is hit, the script automatically pauses for 60 seconds, reloads the page, and resumes without any manual intervention.
 
 ## Reset Chrome automation profile
 
-If Chrome gets stuck on an old session or you want to start fresh, run:
+If Chrome gets stuck on an old session or you want to sign in with a different account, delete the automation profile folder:
 
 ```bash
-remove.bat
+rmdir /s /q .chrome-automation
 ```
 
-That removes the local `.chrome-automation` profile folder used by the script.
+The next run will open a fresh Chrome window and ask you to sign in again.
 
 ## Notes
 
 - The script targets your own posts only. It skips anything it cannot delete.
-- Retweets appear in your posts feed and are handled separately from original posts.
+- Reposts appear on the posts tab and are handled automatically alongside original tweets.
 - If Chrome is installed in a non-standard location, update the Chrome path candidates at the top of `script.js`.
-- Deletion speed depends on X's feed loading time. The script waits for each post to fully disappear before moving to the next one.
+- Deletion speed depends on X's feed loading time. The script waits for each post to fully disappear from the DOM before moving to the next one.
