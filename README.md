@@ -4,7 +4,7 @@ Browser automation toolkit for X (Twitter) — bulk delete posts, replies, retwe
 
 ## What it does
 
-The script opens Chrome using your existing profile, signs in automatically, and lets you pick which actions to run:
+The script opens Chrome using your existing profile and lets you pick which actions to run:
 
 - **Delete posts** — removes your own tweets one by one
 - **Delete replies** — removes replies you have made
@@ -49,7 +49,7 @@ Your choice (e.g. 1,3,4):
 
 Enter any combination and press Enter. The script will open Chrome, detect your profile automatically, and start processing.
 
-The first run may show an X sign-in screen. Sign in inside the Chrome window and the session will be saved for all future runs.
+The first run may open Chrome and prompt you to sign in to X. If that happens, ```sign in and press Enter in the terminal``` and the session will be saved for all future runs. If you have multiple X accounts, make sure to sign in to the one you want to clean up.
 
 ## Arguments
 
@@ -91,13 +91,13 @@ By default new runs append to existing logs. Pass `overwrite` as the third argum
 
 ## Reset Chrome automation profile
 
-If Chrome gets stuck or you want to sign in with a different account, delete the local automation profile:
+If Chrome gets stuck on an old session or you want to start fresh, run:
 
 ```bash
-rmdir /s /q .chrome-automation
+remove.bat
 ```
 
-The next run will open a fresh Chrome window and ask you to sign in again.
+That removes the local `.chrome-automation` profile folder used by the script.
 
 ## Notes
 
