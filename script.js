@@ -53,7 +53,7 @@ async function waitForTweet(page) {
 }
 
 // ── Delete own posts / replies ────────────────────────────────────────────────
-async function deletePosts(page, profileUrl, tab, logFile) {
+async function deletePosts(page, profileUrl, tab, logFile, state) {
   const tabUrl = tab === "replies" ? `${profileUrl}/with_replies` : profileUrl;
   const log = loadLog(logFile);
   let count = log.length;
@@ -71,6 +71,9 @@ async function deletePosts(page, profileUrl, tab, logFile) {
 
   // Extract handle from profileUrl e.g. https://x.com/handle
   const ownHandle = profileUrl.split("/").pop().toLowerCase();
+
+  let lastDeletedId = null;
+  let sameIdStreak = 0;
 
   while (count < DELETE_LIMIT) {
     // Find the first tweet that belongs to this user
@@ -95,9 +98,15 @@ async function deletePosts(page, profileUrl, tab, logFile) {
     }
     emptyScrolls = 0;
 
-    const postText = await page.evaluate(el =>
-      el.querySelector('[data-testid="tweetText"]')?.innerText?.trim() ?? "(no text)"
-    , tweet);
+    const { postText, tweetId } = await page.evaluate((el, handle) => {
+      const statusLinks = Array.from(el.querySelectorAll('a[href*="/status/"]'));
+      const ownLink = statusLinks.find(l => l.getAttribute("href")?.split("/")?.[1]?.toLowerCase() === handle);
+      const id = ownLink?.getAttribute("href")?.split("/status/")?.[1] ?? null;
+      return {
+        postText: el.querySelector('[data-testid="tweetText"]')?.innerText?.trim() ?? "(no text)",
+        tweetId: id,
+      };
+    }, tweet, ownHandle);
 
     // For replies tab: find the link of the tweet being replied to (the parent tweet above)
     const repliedToUrl = tab === "replies" ? await page.evaluate((el, handle) => {
@@ -119,6 +128,17 @@ async function deletePosts(page, profileUrl, tab, logFile) {
       }
       return null;
     }, tweet, ownHandle) : null;
+
+    // Check for rate limit — pause and reload if hit
+    if (state.rateLimited) {
+      const waitSec = 60;
+      console.log(`⏳ Rate limited by X (429). Waiting ${waitSec}s before continuing...`);
+      await sleep(waitSec * 1000);
+      await page.reload({ waitUntil: "domcontentloaded", timeout: 30000 });
+      await sleep(3000);
+      state.rateLimited = false;
+      continue;
+    }
 
     // Re-query caret fresh to avoid stale element errors
     let menuOpened = false;
@@ -184,15 +204,40 @@ async function deletePosts(page, profileUrl, tab, logFile) {
       );
     }
 
+    // Verify deletion actually happened — if tweet is still there, don't count it
+    let actuallyDeleted = false;
     try {
       await page.waitForFunction(
         txt => !Array.from(document.querySelectorAll('[data-testid="tweetText"]')).some(el => el.innerText?.trim() === txt),
         { timeout: 5000 }, postText
       );
-    } catch {}
+      actuallyDeleted = true;
+    } catch {
+      // Tweet still visible — deletion failed silently
+      console.log(`⚠️  Deletion did not go through for: "${postText.substring(0, 60)}" — retrying...`);
+      await sleep(1000);
+    }
+
+    if (!actuallyDeleted) continue;
+
+    // Detect stuck loop by tweet ID — same ID appearing repeatedly means X isn't removing it
+    if (tweetId && tweetId === lastDeletedId) {
+      sameIdStreak++;
+      if (sameIdStreak >= 3) {
+        console.log("⚠️  Same tweet ID appearing repeatedly — reloading page...");
+        await page.reload({ waitUntil: "domcontentloaded", timeout: 30000 });
+        await sleep(3000);
+        sameIdStreak = 0;
+        lastDeletedId = null;
+        continue;
+      }
+    } else {
+      sameIdStreak = 0;
+    }
+    lastDeletedId = tweetId;
 
     count++;
-    const entry = { index: count, text: postText, deletedAt: new Date().toISOString() };
+    const entry = { index: count, text: postText, tweetId: tweetId ?? undefined, deletedAt: new Date().toISOString() };
     if (repliedToUrl) entry.repliedTo = repliedToUrl;
     log.push(entry);
     console.log(`🗑️  [${count}] "${postText.substring(0, 80)}"`);
@@ -203,7 +248,7 @@ async function deletePosts(page, profileUrl, tab, logFile) {
 }
 
 // ── Undo retweets ─────────────────────────────────────────────────────────────
-async function undoRetweets(page, profileUrl, logFile) {
+async function undoRetweets(page, profileUrl, logFile, state) {
   const log = loadLog(logFile);
   let count = log.length;
   let emptyScrolls = 0;
@@ -268,7 +313,7 @@ async function undoRetweets(page, profileUrl, logFile) {
 }
 
 // ── Unlike posts ──────────────────────────────────────────────────────────────
-async function unlikePosts(page, profileUrl, logFile) {
+async function unlikePosts(page, profileUrl, logFile, state) {
   const log = loadLog(logFile);
   let count = log.length;
   let emptyScrolls = 0;
@@ -290,9 +335,15 @@ async function unlikePosts(page, profileUrl, logFile) {
       continue;
     }
 
-    const postText = await page.evaluate(el =>
-      el.querySelector('[data-testid="tweetText"]')?.innerText?.trim() ?? "(no text)"
-    , tweet);
+    const { postText, tweetId } = await page.evaluate((el, handle) => {
+      const statusLinks = Array.from(el.querySelectorAll('a[href*="/status/"]'));
+      const ownLink = statusLinks.find(l => l.getAttribute("href")?.split("/")?.[1]?.toLowerCase() === handle);
+      const id = ownLink?.getAttribute("href")?.split("/status/")?.[1] ?? null;
+      return {
+        postText: el.querySelector('[data-testid="tweetText"]')?.innerText?.trim() ?? "(no text)",
+        tweetId: id,
+      };
+    }, tweet, ownHandle);
 
     // For replies tab: find the link of the tweet being replied to (the parent tweet above)
     const repliedToUrl = tab === "replies" ? await page.evaluate((el, handle) => {
@@ -378,7 +429,6 @@ What would you like to do? (enter numbers separated by commas)
   page.on("request", req => {
     const url = req.url();
     const type = req.resourceType();
-    // Only block document navigations to non-X pages
     if (type === "document") {
       try {
         const host = new URL(url).hostname;
@@ -390,6 +440,16 @@ What would you like to do? (enter numbers separated by commas)
       } catch {}
     }
     req.continue();
+  });
+
+  // Detect 429 rate limit from X API and pause
+  const state = { rateLimited: false };
+  page.on("response", async res => {
+    if (res.url().includes("DeleteTweet") || res.url().includes("CreateRetweet") || res.url().includes("FavoriteTweet")) {
+      if (res.status() === 429) {
+        state.rateLimited = true;
+      }
+    }
   });
 
   console.log("\nOpening X...");
@@ -415,10 +475,10 @@ What would you like to do? (enter numbers separated by commas)
     profileUrl = `https://x.com/${username}`;
   }
 
-  if (choices.has("1")) await deletePosts(page, profileUrl, "posts",   path.join(OUT_DIR, "deleted-posts.json"));
-  if (choices.has("2")) await deletePosts(page, profileUrl, "replies", path.join(OUT_DIR, "deleted-replies.json"));
-  if (choices.has("3")) await undoRetweets(page, profileUrl,           path.join(OUT_DIR, "undone-retweets.json"));
-  if (choices.has("4")) await unlikePosts(page, profileUrl,            path.join(OUT_DIR, "unliked-posts.json"));
+  if (choices.has("1")) await deletePosts(page, profileUrl, "posts",   path.join(OUT_DIR, "deleted-posts.json"), state);
+  if (choices.has("2")) await deletePosts(page, profileUrl, "replies", path.join(OUT_DIR, "deleted-replies.json"), state);
+  if (choices.has("3")) await undoRetweets(page, profileUrl,           path.join(OUT_DIR, "undone-retweets.json"), state);
+  if (choices.has("4")) await unlikePosts(page, profileUrl,            path.join(OUT_DIR, "unliked-posts.json"), state);
 
   console.log("\n✅ All done.");
   await browser.close();
